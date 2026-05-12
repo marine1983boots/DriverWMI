@@ -1,0 +1,117 @@
+#Requires -RunAsAdministrator
+#Requires -Version 5.1
+
+[CmdletBinding()]
+param (
+    [string]$WmiNamespace = 'root\business\Drivers',
+    [string]$WmiClassName = 'HP_Driver',
+    [string[]]$HpCategories = @('Driver', 'Dock')
+)
+
+function Write-Log {
+    param ([string]$Message, [ValidateSet('INFO','OK','WARN','FAIL')][string]$Level = 'INFO')
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [$Level] $Message"
+}
+
+function Test-HpcmslAvailable {
+    try {
+        Import-Module -Name HPCMSL -ErrorAction Stop
+        Write-Log -Message 'HPCMSL module loaded.' -Level 'OK'
+    }
+    catch {
+        Write-Log -Message 'HPCMSL not found. Install via: Install-Module -Name HPCMSL -Force' -Level 'FAIL'
+        throw 'HPCMSL module unavailable.'
+    }
+}
+
+function Test-WmiNamespaceExists {
+    param ([string]$Namespace)
+    $LastSlash = $Namespace.LastIndexOf('\')
+    $ParentNs  = $Namespace.Substring(0, $LastSlash)
+    $ChildName = $Namespace.Substring($LastSlash + 1)
+    $Exists = Get-CimInstance -Namespace $ParentNs -ClassName __NAMESPACE -Filter "Name = '$ChildName'" -ErrorAction SilentlyContinue
+    return ($null -ne $Exists)
+}
+
+function Remove-WmiClassIfExists {
+    param ([string]$Namespace, [string]$ClassName)
+    try {
+        $ExistingClass = [System.Management.ManagementClass]::new($Namespace, $ClassName, $null)
+        $ExistingClass.Get()
+        Write-Log -Message "Class '$ClassName' exists - removing for clean recreate." -Level 'WARN'
+        $ExistingClass.Delete()
+        Write-Log -Message "Class '$ClassName' removed." -Level 'OK'
+    }
+    catch {
+        Write-Log -Message "Class '$ClassName' does not exist - creating fresh." -Level 'INFO'
+    }
+}
+
+function New-HpDriverWmiClass {
+    param ([string]$Namespace, [string]$ClassName)
+    try {
+        $Scope = [System.Management.ManagementScope]::new($Namespace)
+        $Scope.Connect()
+        $NewClass = [System.Management.ManagementClass]::new($Scope, [System.Management.ManagementPath]::new(), $null)
+        $NewClass['__CLASS'] = $ClassName
+
+        $NewClass.Properties.Add('Id',          [System.Management.CimType]::String, $false)
+        $NewClass.Properties['Id'].Qualifiers.Add('Key',  $true, $false, $true, $false, $true)
+        $NewClass.Properties.Add('Name',        [System.Management.CimType]::String, $false)
+        $NewClass.Properties.Add('Version',     [System.Management.CimType]::String, $false)
+        $NewClass.Properties.Add('ReleaseType', [System.Management.CimType]::String, $false)
+        $NewClass.Properties.Add('Category',    [System.Management.CimType]::String, $false)
+
+        $NewClass.Put() | Out-Null
+        Write-Log -Message "WMI class '$ClassName' created in '$Namespace'." -Level 'OK'
+    }
+    catch {
+        Write-Log -Message "Failed to create WMI class: $($_.Exception.Message)" -Level 'FAIL'
+        throw
+    }
+}
+
+function Add-HpDriverInstances {
+    param ([string]$Namespace, [string]$ClassName, [object[]]$Softpaqs)
+    $Added = 0; $Failed = 0; $Index = 0; $Total = $Softpaqs.Count
+
+    foreach ($Sp in $Softpaqs) {
+        $Index++
+        try {
+            Write-Log -Message "($Index/$Total) Adding $($Sp.Id) - $($Sp.Name)" -Level 'INFO'
+            $Props = @{
+                Id          = [string]$Sp.Id
+                Name        = [string]$Sp.Name
+                Version     = [string]$Sp.Version
+                ReleaseType = [string]$Sp.ReleaseType
+                Category    = [string]$Sp.Category
+            }
+            New-CimInstance -Namespace $Namespace -ClassName $ClassName -Property $Props -ErrorAction Stop | Out-Null
+            $Added++
+        }
+        catch {
+            Write-Log -Message "FAILED for $($Sp.Id): $($_.Exception.Message)" -Level 'FAIL'
+            $Failed++
+        }
+    }
+    return [PSCustomObject]@{ Added = $Added; Failed = $Failed }
+}
+
+Write-Log -Message "Target: $WmiNamespace \ $WmiClassName | Categories: $($HpCategories -join ', ')" -Level 'INFO'
+
+if (-not (Test-WmiNamespaceExists -Namespace $WmiNamespace)) {
+    Write-Log -Message "Namespace '$WmiNamespace' missing. Run namespace creation script first." -Level 'FAIL'
+    exit 1
+}
+
+Test-HpcmslAvailable
+Remove-WmiClassIfExists -Namespace $WmiNamespace -ClassName $WmiClassName
+New-HpDriverWmiClass    -Namespace $WmiNamespace -ClassName $WmiClassName
+
+Write-Log -Message "Querying HP CMSL (30-60s)..." -Level 'INFO'
+$Softpaqs = Get-HPSoftpaqList -Category $HpCategories -ErrorAction Stop
+Write-Log -Message "Retrieved $($Softpaqs.Count) softpaqs." -Level 'OK'
+
+$Result = Add-HpDriverInstances -Namespace $WmiNamespace -ClassName $WmiClassName -Softpaqs $Softpaqs
+
+Write-Log -Message "SUMMARY: Added=$($Result.Added) Failed=$($Result.Failed)" -Level 'OK'
